@@ -122,7 +122,7 @@ func TestDurabilityOrder(t *testing.T) {
 	)
 
 	// Disown, not the last owner: a durable record rewrite and no blob call.
-	if err := s.ix.Disown(h, "alice", t0, func() error { return s.del(h) }); err != nil {
+	if _, err := s.ix.Disown(h, "alice", t0, func() error { return s.del(h) }); err != nil {
 		t.Fatal(err)
 	}
 	expectOps(t, s.rec, h,
@@ -131,13 +131,16 @@ func TestDurabilityOrder(t *testing.T) {
 		"fsyncdir index",
 	)
 
-	// Disown, the last owner: the record's unlink is durable before the blob
-	// is unlinked. The blob unlink is not synced (a lost one is an orphan the
+	// Disown, the last owner: the removal record is durable first, then the
+	// record's unlink, then the blob is unlinked. The blob unlink is not synced (a lost one is an orphan the
 	// boot reconcile reclaims).
-	if err := s.ix.Disown(h, "bob", t0, func() error { return s.del(h) }); err != nil {
+	if _, err := s.ix.Disown(h, "bob", t0, func() error { return s.del(h) }); err != nil {
 		t.Fatal(err)
 	}
 	expectOps(t, s.rec, h,
+		"fsync removed/<tmp>",
+		"rename removed/<tmp> -> removed/<h>.json",
+		"fsyncdir removed",
 		"unlink index/<h>.json",
 		"fsyncdir index",
 		"unlink blobs/<hh>/<h>",
@@ -165,18 +168,22 @@ func TestSweepSyncsIndexOnceBeforeAnyBlob(t *testing.T) {
 	}
 	first, second := min(a, b), max(a, b)
 	got := s.rec.Ops()
-	// The record unlinks come in map order; everything after them is fixed.
-	unlinks := []string{"unlink index/" + a + ".json", "unlink index/" + b + ".json"}
-	if len(got) != 5 || !slices.Contains(unlinks, got[0]) || !slices.Contains(unlinks, got[1]) || got[0] == got[1] {
-		t.Fatalf("sweep calls: %q", got)
+	// Every removal record is durable, under one fsync of removed/, before
+	// any record goes; then the unlinks, one fsync of index/, and the blobs.
+	want := []string{}
+	for _, h := range []string{first, second} {
+		want = append(want, "fsync removed/<tmp>", "rename removed/<tmp> -> removed/"+h+".json")
 	}
-	want := []string{
+	want = append(want,
+		"fsyncdir removed",
+		"unlink index/"+first+".json",
+		"unlink index/"+second+".json",
 		"fsyncdir index",
-		"unlink blobs/" + first[:2] + "/" + first,
-		"unlink blobs/" + second[:2] + "/" + second,
-	}
-	if !slices.Equal(got[2:], want) {
-		t.Fatalf("sweep calls after the unlinks:\n  got  %q\n  want %q", got[2:], want)
+		"unlink blobs/"+first[:2]+"/"+first,
+		"unlink blobs/"+second[:2]+"/"+second,
+	)
+	if !slices.Equal(got, want) {
+		t.Fatalf("sweep calls:\n  got  %q\n  want %q", got, want)
 	}
 }
 
@@ -239,12 +246,12 @@ func TestFailedIndexSyncIsRetried(t *testing.T) {
 
 	// The same for a last-owner Disown: no blob is deleted while the record's
 	// removal is not durable.
-	if err := s.ix.Disown(h, "alice", t0, func() error { return s.del(h) }); err != nil {
+	if _, err := s.ix.Disown(h, "alice", t0, func() error { return s.del(h) }); err != nil {
 		t.Fatal(err)
 	}
 	s.rec.FailSyncDir = map[string]error{"index": errors.New("EIO")}
 	s.rec.Reset()
-	if err := s.ix.Disown(h, "bob", t0, func() error { return s.del(h) }); err == nil {
+	if _, err := s.ix.Disown(h, "bob", t0, func() error { return s.del(h) }); err == nil {
 		t.Fatal("last disown succeeded with index/ unsynced")
 	}
 	for _, op := range s.rec.Ops() {
@@ -258,10 +265,13 @@ func TestFailedIndexSyncIsRetried(t *testing.T) {
 	// The retry unlinks nothing new, syncs, and only then deletes the blob.
 	s.rec.FailSyncDir = nil
 	s.rec.Reset()
-	if err := s.ix.Disown(h, "bob", t0, func() error { return s.del(h) }); err != nil {
+	if _, err := s.ix.Disown(h, "bob", t0, func() error { return s.del(h) }); err != nil {
 		t.Fatal(err)
 	}
 	expectOps(t, s.rec, h,
+		"fsync removed/<tmp>",
+		"rename removed/<tmp> -> removed/<h>.json",
+		"fsyncdir removed",
 		"unlink index/<h>.json",
 		"fsyncdir index",
 		"unlink blobs/<hh>/<h>",
@@ -292,6 +302,9 @@ func TestSweepWithFailedSyncDeletesNothing(t *testing.T) {
 		t.Fatalf("retried sweep: removed=%d err=%v", len(removed), err)
 	}
 	expectOps(t, s.rec, h,
+		"fsync removed/<tmp>",
+		"rename removed/<tmp> -> removed/<h>.json",
+		"fsyncdir removed",
 		"unlink index/<h>.json",
 		"fsyncdir index",
 		"unlink blobs/<hh>/<h>",
@@ -306,7 +319,7 @@ func TestOpenSyncsWhatItLoads(t *testing.T) {
 	if _, err := OpenFS(filepath.Join(root, "index"), rec); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := rec.Ops(), []string{"fsyncdir index", "fsyncdir ."}; !slices.Equal(got, want) {
+	if got, want := rec.Ops(), []string{"fsyncdir index", "fsyncdir removed", "fsyncdir ."}; !slices.Equal(got, want) {
 		t.Fatalf("Open calls = %q, want %q", got, want)
 	}
 }
@@ -334,7 +347,7 @@ func TestReuploadAfterFailedSyncRewritesTheRecord(t *testing.T) {
 				}
 			}
 			s.rec.FailSyncDir = map[string]error{"index": errors.New("EMFILE")}
-			if err := s.ix.Disown(h, tc.disown, t0, func() error { return s.del(h) }); err == nil {
+			if _, err := s.ix.Disown(h, tc.disown, t0, func() error { return s.del(h) }); err == nil {
 				t.Fatal("disown succeeded with index/ unsynced")
 			}
 			s.rec.FailSyncDir = nil

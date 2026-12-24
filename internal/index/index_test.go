@@ -27,7 +27,7 @@ func add(t *testing.T, ix *Index, h, owner string, bytes int64, exp *time.Time, 
 }
 
 func TestRecordsSurviveARestart(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "index")
 	ix, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,10 @@ func TestRecordsSurviveARestart(t *testing.T) {
 }
 
 func TestOpenRefusesACorruptRecord(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "index")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, hash('a')+".json"), []byte("not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +73,7 @@ func TestOpenRefusesACorruptRecord(t *testing.T) {
 }
 
 func TestExpiryOnlyExtends(t *testing.T) {
-	ix, _ := Open(t.TempDir())
+	ix, _ := Open(filepath.Join(t.TempDir(), "index"))
 	h := hash('a')
 
 	r, existed := add(t, ix, h, "alice", 1, at(48*time.Hour), t0)
@@ -99,7 +102,7 @@ func TestExpiryOnlyExtends(t *testing.T) {
 }
 
 func TestExpiredIsGoneEverywhere(t *testing.T) {
-	ix, _ := Open(t.TempDir())
+	ix, _ := Open(filepath.Join(t.TempDir(), "index"))
 	add(t, ix, hash('a'), "alice", 5, at(time.Hour), t0)
 	later := t0.Add(time.Hour)
 	if _, ok := ix.Get(hash('a'), later); ok {
@@ -108,7 +111,7 @@ func TestExpiredIsGoneEverywhere(t *testing.T) {
 	if got := ix.Owned("alice", later); len(got) != 0 {
 		t.Fatalf("Owned returned expired records: %+v", got)
 	}
-	if err := ix.Disown(hash('a'), "alice", later, noop); !errors.Is(err, ErrNotFound) {
+	if _, err := ix.Disown(hash('a'), "alice", later, noop); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Disown of expired = %v", err)
 	}
 	// Re-uploading expired bytes starts a fresh record: old owners do not
@@ -120,7 +123,7 @@ func TestExpiredIsGoneEverywhere(t *testing.T) {
 }
 
 func TestQuota(t *testing.T) {
-	ix, _ := Open(t.TempDir())
+	ix, _ := Open(filepath.Join(t.TempDir(), "index"))
 	up := func(h, owner string, n int64) error {
 		_, _, err := ix.Add(Upload{SHA256: h, Bytes: n, ContentType: "image/png", Ext: "png", Owner: owner}, 100, t0, noop)
 		return err
@@ -147,20 +150,20 @@ func TestQuota(t *testing.T) {
 }
 
 func TestDisownAndSweep(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "index")
 	ix, _ := Open(dir)
 	add(t, ix, hash('a'), "alice", 1, nil, t0)
 	add(t, ix, hash('a'), "bob", 1, nil, t0)
 
-	if err := ix.Disown(hash('a'), "mallory", t0, noop); !errors.Is(err, ErrNotFound) {
+	if _, err := ix.Disown(hash('a'), "mallory", t0, noop); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("non-owner disown = %v", err)
 	}
 	last := 0
 	onLast := func() error { last++; return nil }
-	if err := ix.Disown(hash('a'), "alice", t0, onLast); err != nil || last != 0 {
+	if _, err := ix.Disown(hash('a'), "alice", t0, onLast); err != nil || last != 0 {
 		t.Fatalf("first disown: err=%v last=%d", err, last)
 	}
-	if err := ix.Disown(hash('a'), "bob", t0, onLast); err != nil || last != 1 {
+	if _, err := ix.Disown(hash('a'), "bob", t0, onLast); err != nil || last != 1 {
 		t.Fatalf("last disown: err=%v last=%d", err, last)
 	}
 	if _, err := os.Stat(filepath.Join(dir, hash('a')+".json")); !os.IsNotExist(err) {

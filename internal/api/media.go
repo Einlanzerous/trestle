@@ -18,10 +18,10 @@ const svgCSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 
 // media is GET/HEAD /m/{sha256} and /m/{sha256}.{ext}: public, blobs only.
 //
-// Unknown, expired, or an extension that disagrees with the record are all
-// 404. The type served is the one sniffed at upload and stored on the
+// Unknown, or an extension that disagrees with the record, is 404. A sha that
+// was held and is not any more answers with the placeholder. The type served is the one sniffed at upload and stored on the
 // record, so …/x.png can never serve text/html; expiry is checked here
-// rather than left to the sweep, so an expired URL dies on time.
+// rather than left to the sweep, so an expired image goes on time.
 func (a *api) media(w http.ResponseWriter, r *http.Request) {
 	hash, ext, hasExt := strings.Cut(r.PathValue("file"), ".")
 	if !blob.ValidHash(hash) {
@@ -30,6 +30,10 @@ func (a *api) media(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, ok := a.Index.Get(hash, a.Now())
 	if !ok {
+		if t, gone := a.Index.Lookup(hash, a.Now()); gone && (!hasExt || ext == t.Ext) {
+			a.servePlaceholder(w, r, t)
+			return
+		}
 		writeError(w, http.StatusNotFound, "not_found", "no such media")
 		return
 	}
@@ -75,6 +79,11 @@ func (a *api) serveBlob(w http.ResponseWriter, r *http.Request, hash string, rec
 
 	f, _, err := a.Blobs.Open(r.Context(), hash)
 	if errors.Is(err, blob.ErrNotFound) {
+		// Removed between the record lookup and the open.
+		if t, gone := a.Index.Lookup(hash, a.Now()); gone && public {
+			a.servePlaceholder(w, r, t)
+			return
+		}
 		a.Logger.Warn("record without blob", "sha256", hash)
 		writeError(w, http.StatusNotFound, "not_found", notFound)
 		return
@@ -125,8 +134,8 @@ func (a *api) serveBlob(w http.ResponseWriter, r *http.Request, hash string, rec
 }
 
 // cacheControl is a year and immutable for a permanent blob. A blob with a
-// TTL caps max-age at the time remaining, because the origin will answer 404
-// after expiry and a cached copy that outlives it — on Cloudflare's edge or in
+// TTL caps max-age at the time remaining, because the origin stops serving
+// the bytes at expiry and a cached copy that outlives it — on Cloudflare's edge or in
 // a browser — would keep serving bytes the owner asked to have removed.
 func cacheControl(expiresAt *time.Time, now time.Time) string {
 	const year = 31536000

@@ -271,3 +271,68 @@ func TestTokenQuotasRefusals(t *testing.T) {
 		})
 	}
 }
+
+// With neither new variable set, nothing expires by default and there is no
+// admin.
+func TestDefaultTTLsAndAdminsAreOffByDefault(t *testing.T) {
+	setEnv(t, required())
+	c, err := Load()
+	if err != nil || c.DefaultTTLByToken != nil || c.AdminTokens != nil {
+		t.Fatalf("Load() = %v, %v %v", err, c.DefaultTTLByToken, c.AdminTokens)
+	}
+}
+
+func TestDefaultTTLByToken(t *testing.T) {
+	env := required()
+	env["TRESTLE_DEFAULT_TTL_BY_TOKEN"] = " agent = 90d "
+	setEnv(t, env)
+	c, err := Load()
+	if err != nil || len(c.DefaultTTLByToken) != 1 || c.DefaultTTLByToken["agent"] != 90*24*time.Hour {
+		t.Fatalf("Load() = %v, %v", err, c.DefaultTTLByToken)
+	}
+	for name, value := range map[string]string{
+		"unknown name": "ghost=90d",
+		"duplicate":    "agent=1d,agent=2d",
+		"never":        "agent=never",
+		"zero":         "agent=0d",
+		"not a ttl":    "agent=soon",
+		"no equals":    "agent",
+		"empty entry":  "agent=1d,",
+		"bad name":     "ag ent=1d",
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := required()
+			env["TRESTLE_DEFAULT_TTL_BY_TOKEN"] = value
+			setEnv(t, env)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TRESTLE_DEFAULT_TTL_BY_TOKEN") {
+				t.Fatalf("Load() = %v, want an error naming TRESTLE_DEFAULT_TTL_BY_TOKEN", err)
+			}
+		})
+	}
+}
+
+func TestAdminTokens(t *testing.T) {
+	env := required()
+	env["TRESTLE_ADMIN_TOKENS"] = "ops=" + strings.Repeat("ab", 32)
+	setEnv(t, env)
+	c, err := Load()
+	if err != nil || len(c.AdminTokens) != 1 || c.AdminTokens[0].Name != "ops" {
+		t.Fatalf("Load() = %v, %+v", err, c.AdminTokens)
+	}
+	_, uploadHash, _ := strings.Cut(required()["TRESTLE_TOKENS"], "=")
+	for name, value := range map[string]string{
+		"an upload token's hash": "ops=" + uploadHash,
+		"not a hash":             "ops=hunter2",
+		"no equals":              "ops",
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := required()
+			env["TRESTLE_ADMIN_TOKENS"] = value
+			setEnv(t, env)
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), "TRESTLE_ADMIN_TOKENS") || strings.Contains(err.Error(), "hunter2") {
+				t.Fatalf("Load() = %v, want an error naming TRESTLE_ADMIN_TOKENS", err)
+			}
+		})
+	}
+}

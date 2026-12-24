@@ -24,11 +24,54 @@ TRESTLE_URL=http://127.0.0.1:4014 TRESTLE_TOKEN=… trestle upload shot.png [--t
 
 Both print the public URL (on a [private instance](#private-instances),
 `url` is `null` and `trestle upload` prints the sha256 instead), e.g.
-`https://trestle.zerogravity.industries/m/<sha256>.png`. With no `ttl` the
-upload is permanent. `ttl` is a Go duration (`720h`) or a day count (`30d`).
+`https://trestle.zerogravity.industries/m/<sha256>.png`. `trestle upload` also
+writes the id and expiry to stderr. `ttl` is a Go duration (`720h`), a day
+count (`30d`) or `never`. With no `ttl`, the upload gets its token's default
+(`TRESTLE_DEFAULT_TTL_BY_TOKEN`) and is permanent if the token has none. Use
+`--ttl never` for an image that has to last, such as one in a README.
 
 The same bytes always get the same URL, whoever uploads them. A later
 upload can only extend the expiry or make it permanent, never shorten it.
+
+## Removing and expiring
+
+```sh
+trestle delete <url|sha256>                 # drop your claim; final
+trestle expire <url|sha256> <ttl|never>     # move your claim's end, earlier or later
+```
+
+Each owner of a blob has its own expiry, and the URL lives as long as the
+longest of them, so neither command can break a URL another token posted. Both
+say when that is the case. There is no undelete: an expired upload cannot be
+revived by `expire`, though the same bytes can be uploaded again.
+
+**An image that expired, was deleted or was purged serves one "This image has
+expired" picture** at its old URL, so old PRs still read properly: status 200,
+`image/png` whatever the URL ends in, `Cache-Control: public, max-age=300`, and
+the header `Trestle-Removed: true` for code that needs to tell. A sha that was
+never held is still 404. The picture is `internal/api/expired.png`.
+
+Copies cached before the removal are out of Trestle's reach: up to a year for a
+permanent upload, at Cloudflare, in GitHub's proxy and in browsers. See
+[cached copies](docs/decisions/serv-258-delete-expire-placeholder.md#cached-copies).
+
+### Admin: purge and bulk expiry
+
+```sh
+export TRESTLE_ADMIN_TOKEN   # from Signet; never type it on the command line
+docker exec -e TRESTLE_ADMIN_TOKEN trestle trestle purge <url|sha256> --reason "…" [--for 30d]
+docker exec -e TRESTLE_ADMIN_TOKEN trestle trestle bulk-expire 90d                      # dry run: counts per token
+docker exec -e TRESTLE_ADMIN_TOKEN trestle trestle bulk-expire 90d --token <name> --apply
+```
+
+`purge` removes the bytes for every owner now and refuses their re-upload, for
+good unless `--for` says otherwise. `bulk-expire` gives a token's permanent
+uploads an expiry counted from now; without `--apply` it changes nothing. It
+cannot tell a PR screenshot from a README image: run `trestle expire <url>
+never` on anything that must stay.
+
+Both answer on loopback only, with an admin token; with no
+`TRESTLE_ADMIN_TOKENS` the routes do not exist.
 
 ## Allowed types
 
@@ -69,12 +112,15 @@ Every `/v1` route needs `Authorization: Bearer <token>`. Errors are JSON:
 
 | route | |
 |---|---|
-| `POST /v1/uploads` | raw body, or `multipart/form-data` with a `file` part; `ttl` as a query parameter or form field. **201** `{id, sha256, url, bytes, content_type, created_at, expires_at, existed}`. 400 `bad_ttl`/`empty_body`, 401, 413 `too_large`/`quota_exceeded`, 415 `unsupported_type`. |
+| `POST /v1/uploads` | raw body, or `multipart/form-data` with a `file` part; `ttl` as a query parameter or form field. **201** `{id, sha256, url, bytes, content_type, created_at, expires_at, blob_expires_at, existed}`: `expires_at` is your claim's end, `blob_expires_at` the URL's. 400 `bad_ttl`/`empty_body`, 401, 403 `purged`, 413 `too_large`/`quota_exceeded`, 415 `unsupported_type`. |
 | `GET /v1/uploads` | `{"uploads":[…]}`: what this token owns, newest first |
 | `GET /v1/uploads/{id}` | one upload this token owns; 404 otherwise |
-| `DELETE /v1/uploads/{id}` | drop this token's ownership; the blob goes when its last owner does. 204, or 404 if not yours |
+| `PATCH /v1/uploads/{id}?ttl=30d\|never` | set this token's own expiry. 200 with the upload, or 404 if not yours |
+| `DELETE /v1/uploads/{id}` | drop this token's ownership; the blob goes when its last owner does. 204 with `Trestle-Blob: removed\|kept`, or 404 if not yours |
+| `POST /v1/admin/purge/{sha256}?reason=…[&for=30d]` | admin token, loopback |
+| `POST /v1/admin/expire?ttl=90d[&token=…][&apply=true]` | admin token, loopback; a dry run unless `apply=true` |
 | `GET`/`HEAD /v1/blobs/{sha256}` | the bytes of a blob this token owns, with byte ranges; 404 when unknown, expired or not yours. `Cache-Control: private, no-cache`, no CORS. `HEAD` asks "do I hold this hash?". Public and private instances |
-| `GET`/`HEAD /m/{sha256}[.{ext}]` | public instance only. Serves the bytes with byte ranges. 404 when the blob is unknown, expired, or the extension disagrees with the record |
+| `GET`/`HEAD /m/{sha256}[.{ext}]` | public instance only. Serves the bytes with byte ranges. A removed blob answers with the placeholder; 404 when the sha was never held or the extension disagrees |
 | `GET /healthz` | `{"status":"ok","version":"0.1.0","sha":"<40 hex>"\|null}` |
 | `GET /readyz` | same shape; 503 `"degraded"` when the data dir is not writable |
 
@@ -89,6 +135,7 @@ it between them (GENZO-50).
 ```sh
 trestle serve                          # the server
 trestle sweep                          # one sweep pass on a STOPPED service (refuses while serve runs)
+trestle purge | bulk-expire            # admin, against the running server (above)
 trestle token mint --name <consumer> > token   # plaintext → stdout, name=sha256 → stderr
 trestle token hash < token             # sha256 of a token Signet already holds
 trestle version
@@ -113,12 +160,16 @@ never appear in logs or errors.
 | `TRESTLE_MAX_VIDEO_BYTES` | `104857600` | |
 | `TRESTLE_QUOTA_BYTES_PER_TOKEN` | `2147483648` | the quota of every token not named below |
 | `TRESTLE_QUOTA_BYTES_BY_TOKEN` | unset | `name=bytes,name=bytes,…`: a quota of its own for the named tokens. A name not in `TRESTLE_TOKENS`, a repeated name, or a value that is not 1 to 1 TiB refuses the boot |
+| `TRESTLE_DEFAULT_TTL_BY_TOKEN` | unset | `name=ttl,…`: the lifetime of an upload that names none, for the named tokens only. A name not in `TRESTLE_TOKENS`, a repeated name or a bad ttl refuses the boot |
+| `TRESTLE_ADMIN_TOKENS` | unset | `name=sha256hex,…`: who may purge and bulk-expire. Unset, there are no admin routes. A hash shared with an upload token refuses the boot |
 | `TRESTLE_SWEEP_INTERVAL` | `1h` | disk reclamation only; expiry is enforced on every read |
 | `TRESTLE_LOG_LEVEL` | `info` | debug/info/warn/error |
 | `TRESTLE_LOG_FORMAT` | `json` | json/text |
 | `TRESTLE_SHUTDOWN_GRACE` | `20s` | |
 
-The upload client reads `TRESTLE_URL` and `TRESTLE_TOKEN`. Any config error
+`upload`, `delete` and `expire` read `TRESTLE_URL` and `TRESTLE_TOKEN`; `purge`
+and `bulk-expire` read `TRESTLE_ADMIN_TOKEN`, and default the URL to this
+host's loopback. Any config error
 refuses the boot, and the message names the variable.
 
 ### Private instances
@@ -136,6 +187,7 @@ first private instance is `trestle-genzo`, the photo library's store.
 ```
 <data>/blobs/<hh>/<sha256>   the bytes; the content hash is the only key
 <data>/index/<sha256>.json   the record: type, ext, owners, expiry
+<data>/removed/<sha256>.json what is left of a removed sha: reason and date
 <data>/tmp/                  in-flight uploads; purged when serve boots
 <data>/.lock                 held by serve for its lifetime; keeps a second process out
 ```

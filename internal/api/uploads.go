@@ -10,13 +10,13 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Einlanzerous/trestle/internal/blob"
 	"github.com/Einlanzerous/trestle/internal/index"
 	"github.com/Einlanzerous/trestle/internal/sniff"
+	"github.com/Einlanzerous/trestle/internal/ttl"
 )
 
 // errSecondFile refuses a multipart body with more than one file part:
@@ -29,17 +29,17 @@ var errSecondFile = errors.New("multipart body has more than one file part")
 // envelope.
 const multipartSlack = 64 << 10
 
-// maxTTLDays keeps days*24h inside a time.Duration.
-const maxTTLDays = 100_000
-
 type uploadView struct {
-	ID          string     `json:"id"`
-	SHA256      string     `json:"sha256"`
-	URL         *string    `json:"url"`
-	Bytes       int64      `json:"bytes"`
-	ContentType string     `json:"content_type"`
-	CreatedAt   time.Time  `json:"created_at"`
-	ExpiresAt   *time.Time `json:"expires_at"`
+	ID          string    `json:"id"`
+	SHA256      string    `json:"sha256"`
+	URL         *string   `json:"url"`
+	Bytes       int64     `json:"bytes"`
+	ContentType string    `json:"content_type"`
+	CreatedAt   time.Time `json:"created_at"`
+	// ExpiresAt is when the caller's own claim ends; BlobExpiresAt is when
+	// the bytes and their URL go, later when another token holds them too.
+	ExpiresAt     *time.Time `json:"expires_at"`
+	BlobExpiresAt *time.Time `json:"blob_expires_at"`
 }
 
 type uploadResponse struct {
@@ -52,20 +52,21 @@ type uploadResponse struct {
 //
 // url is null on a private instance: there is no /m/ to fetch from, and a
 // string that looks like a URL would get pasted somewhere and 404.
-func (a *api) view(r index.Record) uploadView {
+func (a *api) view(r index.Record, owner string) uploadView {
 	var u *string
 	if !a.Private {
 		s := a.PublicBaseURL + "/m/" + r.SHA256 + "." + r.Ext
 		u = &s
 	}
 	return uploadView{
-		ID:          r.SHA256,
-		SHA256:      r.SHA256,
-		URL:         u,
-		Bytes:       r.Bytes,
-		ContentType: r.ContentType,
-		CreatedAt:   r.CreatedAt,
-		ExpiresAt:   r.ExpiresAt,
+		ID:            r.SHA256,
+		SHA256:        r.SHA256,
+		URL:           u,
+		Bytes:         r.Bytes,
+		ContentType:   r.ContentType,
+		CreatedAt:     r.CreatedAt,
+		ExpiresAt:     r.ExpiryOf(owner),
+		BlobExpiresAt: r.ExpiresAt,
 	}
 }
 
@@ -78,8 +79,8 @@ func (a *api) view(r index.Record) uploadView {
 // written to a temp file, and committed only once the index accepts it.
 func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 	owner := caller(r)
-	ttl := r.URL.Query().Get("ttl")
-	if _, err := parseTTL(ttl, time.Time{}); err != nil {
+	lifetime := r.URL.Query().Get("ttl")
+	if _, err := parseTTL(lifetime, time.Time{}); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_ttl", err.Error())
 		return
 	}
@@ -104,7 +105,7 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if formTTL != "" {
-			ttl = formTTL
+			lifetime = formTTL
 		}
 		src = part
 	}
@@ -162,11 +163,11 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if formTTL != "" {
-			ttl = formTTL
+			lifetime = formTTL
 		}
 	}
 	now := a.Now()
-	expiresAt, err := parseTTL(ttl, now)
+	expiresAt, err := a.uploadExpiry(owner, lifetime, now)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_ttl", err.Error())
 		return
@@ -183,6 +184,11 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 		Owner:       owner,
 		ExpiresAt:   expiresAt,
 	}, quota, now, func() error { return bw.Commit(hash) })
+	if errors.Is(err, index.ErrBlocked) {
+		writeError(w, http.StatusForbidden, "purged",
+			"an administrator purged these bytes; they may not be uploaded again")
+		return
+	}
 	if errors.Is(err, index.ErrQuota) {
 		writeError(w, http.StatusRequestEntityTooLarge, "quota_exceeded",
 			fmt.Sprintf("this upload would take the token past its %d-byte quota", quota))
@@ -193,7 +199,18 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info(r).owners = rec.Owners
-	writeJSON(w, http.StatusCreated, uploadResponse{uploadView: a.view(rec), Existed: existed})
+	writeJSON(w, http.StatusCreated, uploadResponse{uploadView: a.view(rec, owner), Existed: existed})
+}
+
+// uploadExpiry is what an upload's ttl asks for. Only an upload that names
+// none takes the token's default: an explicit ttl, `never` included,
+// overrides it.
+func (a *api) uploadExpiry(owner, lifetime string, now time.Time) (*time.Time, error) {
+	if d, ok := a.DefaultTTLs[owner]; ok && lifetime == "" {
+		t := now.Add(d).UTC()
+		return &t, nil
+	}
+	return parseTTL(lifetime, now)
 }
 
 // nextFilePart advances to the `file` part, collecting a ttl field seen on
@@ -246,24 +263,15 @@ func readField(p *multipart.Part) (string, error) {
 	return strings.TrimSpace(string(b)), err
 }
 
-// parseTTL turns a Go duration or an `Nd` day count into an absolute expiry.
-// Empty means permanent (nil): there is no default TTL.
+// parseTTL turns a ttl into an absolute expiry. Empty and `never` are
+// permanent (nil); a token's default is applied by uploadExpiry, not here.
 func parseTTL(s string, now time.Time) (*time.Time, error) {
-	if s == "" {
+	if s == "" || s == ttl.Never {
 		return nil, nil
 	}
-	var d time.Duration
-	if days, ok := strings.CutSuffix(s, "d"); ok {
-		n, err := strconv.Atoi(days)
-		if err != nil || n < 1 || n > maxTTLDays {
-			return nil, fmt.Errorf("ttl %q is not a positive day count", s)
-		}
-		d = time.Duration(n) * 24 * time.Hour
-	} else {
-		var err error
-		if d, err = time.ParseDuration(s); err != nil || d <= 0 {
-			return nil, fmt.Errorf("ttl %q is not a positive Go duration or Nd day count", s)
-		}
+	d, err := ttl.Parse(s)
+	if err != nil {
+		return nil, err
 	}
 	t := now.Add(d).UTC()
 	return &t, nil
@@ -286,10 +294,11 @@ func (a *api) internal(w http.ResponseWriter, what string, err error) {
 }
 
 func (a *api) list(w http.ResponseWriter, r *http.Request) {
-	recs := a.Index.Owned(caller(r), a.Now())
+	owner := caller(r)
+	recs := a.Index.Owned(owner, a.Now())
 	out := make([]uploadView, 0, len(recs))
 	for _, rec := range recs {
-		out = append(out, a.view(rec))
+		out = append(out, a.view(rec, owner))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"uploads": out})
 }
@@ -305,7 +314,36 @@ func (a *api) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info(r).hash = id
-	writeJSON(w, http.StatusOK, a.view(rec))
+	writeJSON(w, http.StatusOK, a.view(rec, caller(r)))
+}
+
+// setExpiry is PATCH /v1/uploads/{id}?ttl=30d|never: the caller's own expiry,
+// earlier or later than before. No other owner's moves.
+func (a *api) setExpiry(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	lifetime := r.URL.Query().Get("ttl")
+	if lifetime == "" {
+		writeError(w, http.StatusBadRequest, "bad_ttl", "ttl is required: a Go duration, an Nd day count or `never`")
+		return
+	}
+	now := a.Now()
+	expiresAt, err := parseTTL(lifetime, now)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_ttl", err.Error())
+		return
+	}
+	rec, err := a.Index.SetExpiry(id, caller(r), expiresAt, now)
+	if errors.Is(err, index.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "no such upload")
+		return
+	}
+	if err != nil {
+		a.internal(w, "set expiry", err)
+		return
+	}
+	ri := info(r)
+	ri.hash, ri.owners = id, rec.Owners
+	writeJSON(w, http.StatusOK, a.view(rec, caller(r)))
 }
 
 func (a *api) delete(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +352,7 @@ func (a *api) delete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such upload")
 		return
 	}
-	err := a.Index.Disown(id, caller(r), a.Now(), func() error {
+	removed, err := a.Index.Disown(id, caller(r), a.Now(), func() error {
 		return a.Blobs.Delete(r.Context(), id)
 	})
 	if errors.Is(err, index.ErrNotFound) {
@@ -326,5 +364,12 @@ func (a *api) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info(r).hash = id
+	// Whether the bytes went or another token still holds them: the URL keeps
+	// serving in the second case, which a 204 alone would hide.
+	if removed {
+		w.Header().Set(headerBlob, "removed")
+	} else {
+		w.Header().Set(headerBlob, "kept")
+	}
 	w.WriteHeader(http.StatusNoContent)
 }

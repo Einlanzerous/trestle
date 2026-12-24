@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Einlanzerous/trestle/internal/config"
+	"github.com/Einlanzerous/trestle/internal/index"
 )
 
 // reqInfo is filled in by handlers for the request log line.
@@ -15,6 +18,8 @@ type reqInfo struct {
 	token  string
 	hash   string
 	owners []string
+	// removed is why a placeholder was served instead of the bytes.
+	removed index.Reason
 }
 
 type infoKey struct{}
@@ -51,7 +56,10 @@ func (a *api) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (a *api) authenticate(header string) string {
+func (a *api) authenticate(header string) string { return matchToken(a.Tokens, header) }
+
+// matchToken is the name in tokens whose digest the bearer token has, or "".
+func matchToken(tokens []config.Token, header string) string {
 	scheme, token, ok := strings.Cut(header, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return ""
@@ -62,7 +70,7 @@ func (a *api) authenticate(header string) string {
 	}
 	sum := sha256.Sum256([]byte(token))
 	match := ""
-	for _, t := range a.Tokens {
+	for _, t := range tokens {
 		if subtle.ConstantTimeCompare(sum[:], t.Hash[:]) == 1 {
 			match = t.Name
 		}
@@ -121,6 +129,9 @@ func (a *api) logRequests(next http.Handler) http.Handler {
 		}
 		if ri.hash != "" {
 			attrs = append(attrs, slog.String("sha256", ri.hash), slog.Any("owners", ri.owners))
+		}
+		if ri.removed != "" {
+			attrs = append(attrs, slog.String("removed", string(ri.removed)))
 		}
 		level := slog.LevelInfo
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {

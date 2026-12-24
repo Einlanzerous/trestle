@@ -76,6 +76,8 @@ type env struct {
 	t     *testing.T
 	root  string
 	h     http.Handler
+	deps  Deps
+	index *index.Index
 	logs  *syncBuf
 	mu    sync.Mutex
 	clock time.Time
@@ -118,7 +120,7 @@ func newEnv(t *testing.T, mutate ...func(*Deps)) *env {
 	for _, m := range mutate {
 		m(&d)
 	}
-	e.h = NewRouter(d)
+	e.h, e.deps, e.index = NewRouter(d), d, ix
 	t.Cleanup(func() {
 		all := e.logs.String() + e.bodies.String()
 		for _, tok := range []string{aliceTok, bobTok, wrongTok} {
@@ -158,13 +160,14 @@ func (e *env) do(method, target, token string, body io.Reader, hdr ...string) *h
 }
 
 type uploadResp struct {
-	ID          string     `json:"id"`
-	SHA256      string     `json:"sha256"`
-	URL         string     `json:"url"`
-	Bytes       int64      `json:"bytes"`
-	ContentType string     `json:"content_type"`
-	ExpiresAt   *time.Time `json:"expires_at"`
-	Existed     bool       `json:"existed"`
+	ID            string     `json:"id"`
+	SHA256        string     `json:"sha256"`
+	URL           string     `json:"url"`
+	Bytes         int64      `json:"bytes"`
+	ContentType   string     `json:"content_type"`
+	ExpiresAt     *time.Time `json:"expires_at"`
+	BlobExpiresAt *time.Time `json:"blob_expires_at"`
+	Existed       bool       `json:"existed"`
 }
 
 func (e *env) upload(token, query string, data []byte, wantStatus int) uploadResp {
@@ -371,9 +374,11 @@ func TestDedupeAndExpiryOnlyExtends(t *testing.T) {
 		t.Fatalf("first = %+v", first)
 	}
 
+	// expires_at is the caller's own claim; blob_expires_at is how long the
+	// URL lives, which a shorter upload leaves alone.
 	second := e.upload(bobTok, "?ttl=10m", data, http.StatusCreated)
-	if !second.Existed || second.URL != first.URL || !second.ExpiresAt.Equal(want) {
-		t.Fatalf("dedupe with a shorter ttl = %+v, want same URL, existed, expiry unchanged", second)
+	if !second.Existed || second.URL != first.URL || !second.BlobExpiresAt.Equal(want) || !second.ExpiresAt.Equal(e.now().Add(10*time.Minute)) {
+		t.Fatalf("dedupe with a shorter ttl = %+v, want same URL, existed, blob expiry unchanged", second)
 	}
 
 	third := e.upload(bobTok, "?ttl=1d", data, http.StatusCreated)
@@ -394,8 +399,8 @@ func TestDedupeAndExpiryOnlyExtends(t *testing.T) {
 
 	e.advance(24 * time.Hour)
 	for _, p := range []string{"/m/" + first.ID, "/m/" + first.ID + ".png"} {
-		if rec := e.do(http.MethodGet, p, "", nil); rec.Code != http.StatusNotFound {
-			t.Fatalf("GET %s after expiry = %d", p, rec.Code)
+		if rec := e.do(http.MethodGet, p, "", nil); !isPlaceholder(rec) {
+			t.Fatalf("GET %s after expiry = %d %v", p, rec.Code, rec.Header())
 		}
 	}
 	if rec := e.do(http.MethodGet, "/v1/uploads/"+first.ID, aliceTok, nil); rec.Code != http.StatusNotFound {
@@ -410,8 +415,11 @@ func TestPermanentWinsOverTTL(t *testing.T) {
 	if r := e.upload(bobTok, "", data, http.StatusCreated); r.ExpiresAt != nil {
 		t.Fatalf("no-ttl upload did not make it permanent: %+v", r)
 	}
-	if r := e.upload(aliceTok, "?ttl=1h", data, http.StatusCreated); r.ExpiresAt != nil {
+	if r := e.upload(aliceTok, "?ttl=1h", data, http.StatusCreated); r.BlobExpiresAt != nil {
 		t.Fatalf("a ttl shortened a permanent blob: %+v", r)
+	}
+	if r := e.upload(bobTok, "?ttl=1h", data, http.StatusCreated); r.ExpiresAt != nil {
+		t.Fatalf("a ttl shortened the caller's own permanent claim: %+v", r)
 	}
 }
 
@@ -588,7 +596,7 @@ func TestOwnerScopedAPI(t *testing.T) {
 	if rec := e.do(http.MethodDelete, "/v1/uploads/"+s.ID, bobTok, nil); rec.Code != http.StatusNoContent {
 		t.Fatalf("bob DELETE = %d %s", rec.Code, rec.Body)
 	}
-	if rec := e.do(http.MethodGet, "/m/"+s.ID+".png", "", nil); rec.Code != http.StatusNotFound {
+	if rec := e.do(http.MethodGet, "/m/"+s.ID+".png", "", nil); !isPlaceholder(rec) {
 		t.Fatalf("blob served after its last owner left: %d", rec.Code)
 	}
 	if _, err := os.Stat(filepath.Join(e.root, "blobs", s.ID[:2], s.ID)); !os.IsNotExist(err) {

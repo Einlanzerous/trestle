@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Einlanzerous/trestle/internal/sniff"
+	"github.com/Einlanzerous/trestle/internal/ttl"
 )
 
 // DefaultPort is the next free slot in the estate's 40xx block after
@@ -59,10 +60,13 @@ type Config struct {
 	MaxVideoBytes      int64            // TRESTLE_MAX_VIDEO_BYTES
 	QuotaBytesPerToken int64            // TRESTLE_QUOTA_BYTES_PER_TOKEN
 	QuotaBytesByToken  map[string]int64 // TRESTLE_QUOTA_BYTES_BY_TOKEN; nil when unset
-	SweepInterval      time.Duration    // TRESTLE_SWEEP_INTERVAL
-	LogLevel           slog.Level       // TRESTLE_LOG_LEVEL
-	LogFormat          string           // TRESTLE_LOG_FORMAT
-	ShutdownGrace      time.Duration    // TRESTLE_SHUTDOWN_GRACE
+	// TRESTLE_DEFAULT_TTL_BY_TOKEN; nil when unset, and uploads are permanent
+	DefaultTTLByToken map[string]time.Duration
+	AdminTokens       []Token       // TRESTLE_ADMIN_TOKENS; nil when unset, and there are no admin routes
+	SweepInterval     time.Duration // TRESTLE_SWEEP_INTERVAL
+	LogLevel          slog.Level    // TRESTLE_LOG_LEVEL
+	LogFormat         string        // TRESTLE_LOG_FORMAT
+	ShutdownGrace     time.Duration // TRESTLE_SHUTDOWN_GRACE
 }
 
 // Load reads the environment and validates it, or returns the first error.
@@ -121,6 +125,13 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.QuotaBytesByToken, err = ParseTokenQuotas(os.Getenv("TRESTLE_QUOTA_BYTES_BY_TOKEN"), c.Tokens); err != nil {
+		return c, err
+	}
+
+	if c.DefaultTTLByToken, err = ParseTokenTTLs(os.Getenv("TRESTLE_DEFAULT_TTL_BY_TOKEN"), c.Tokens); err != nil {
+		return c, err
+	}
+	if c.AdminTokens, err = ParseAdminTokens(os.Getenv("TRESTLE_ADMIN_TOKENS"), c.Tokens); err != nil {
 		return c, err
 	}
 
@@ -190,6 +201,69 @@ func ParseTokens(raw string) ([]Token, error) {
 	if v == "" {
 		return nil, fmt.Errorf("config: TRESTLE_TOKENS is required (name=sha256hex, comma-separated; see `trestle token mint`)")
 	}
+	return parseTokenList("TRESTLE_TOKENS", v)
+}
+
+// ParseAdminTokens parses TRESTLE_ADMIN_TOKENS, the same shape as
+// TRESTLE_TOKENS. Unset or blank is nil: nobody can purge. A digest shared
+// with an upload token refuses the boot, because every holder of that token
+// would then be an admin.
+func ParseAdminTokens(raw string, tokens []Token) ([]Token, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil, nil
+	}
+	admins, err := parseTokenList("TRESTLE_ADMIN_TOKENS", v)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range admins {
+		for _, t := range tokens {
+			if a.Hash == t.Hash {
+				return nil, fmt.Errorf("config: TRESTLE_ADMIN_TOKENS entry %q has the same hash as TRESTLE_TOKENS entry %q; mint the admin its own token", a.Name, t.Name)
+			}
+		}
+	}
+	return admins, nil
+}
+
+// ParseTokenTTLs parses `name=ttl,name=ttl,…` (TRESTLE_DEFAULT_TTL_BY_TOKEN).
+//
+// Unset or blank is nil. There is no default for every token on purpose: a
+// token nobody listed keeps its uploads for good. A name not in tokens
+// refuses the boot, as for the quotas.
+func ParseTokenTTLs(raw string, tokens []Token) (map[string]time.Duration, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil, nil
+	}
+	known := map[string]bool{}
+	for _, t := range tokens {
+		known[t.Name] = true
+	}
+	out := map[string]time.Duration{}
+	for i, entry := range strings.Split(v, ",") {
+		name, val, ok := strings.Cut(strings.TrimSpace(entry), "=")
+		name, val = strings.TrimSpace(name), strings.TrimSpace(val)
+		if !ok || !ValidTokenName(name) {
+			return nil, fmt.Errorf("config: TRESTLE_DEFAULT_TTL_BY_TOKEN entry %d is not name=ttl with a token name of letters, digits, '-', '_' or '.'", i+1)
+		}
+		if !known[name] {
+			return nil, fmt.Errorf("config: TRESTLE_DEFAULT_TTL_BY_TOKEN names %q, which is not in TRESTLE_TOKENS", name)
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("config: TRESTLE_DEFAULT_TTL_BY_TOKEN names %q twice", name)
+		}
+		d, err := ttl.Parse(val)
+		if err != nil {
+			return nil, fmt.Errorf("config: TRESTLE_DEFAULT_TTL_BY_TOKEN entry %q: %w", name, err)
+		}
+		out[name] = d
+	}
+	return out, nil
+}
+
+func parseTokenList(variable, v string) ([]Token, error) {
 	var out []Token
 	names := map[string]bool{}
 	hashes := map[[sha256.Size]byte]bool{}
@@ -197,20 +271,20 @@ func ParseTokens(raw string) ([]Token, error) {
 		name, hexHash, ok := strings.Cut(strings.TrimSpace(entry), "=")
 		name, hexHash = strings.TrimSpace(name), strings.TrimSpace(hexHash)
 		if !ok || !ValidTokenName(name) {
-			return nil, fmt.Errorf("config: TRESTLE_TOKENS entry %d is not name=sha256hex with a name of letters, digits, '-', '_' or '.'", i+1)
+			return nil, fmt.Errorf("config: %s entry %d is not name=sha256hex with a name of letters, digits, '-', '_' or '.'", variable, i+1)
 		}
 		var t Token
 		t.Name = name
 		b, err := hex.DecodeString(hexHash)
 		if err != nil || len(b) != sha256.Size {
-			return nil, fmt.Errorf("config: TRESTLE_TOKENS entry %q does not carry a 64-character hex SHA-256 (the service holds hashes, not tokens)", name)
+			return nil, fmt.Errorf("config: %s entry %q does not carry a 64-character hex SHA-256 (the service holds hashes, not tokens)", variable, name)
 		}
 		copy(t.Hash[:], b)
 		if names[name] {
-			return nil, fmt.Errorf("config: TRESTLE_TOKENS names %q twice", name)
+			return nil, fmt.Errorf("config: %s names %q twice", variable, name)
 		}
 		if hashes[t.Hash] {
-			return nil, fmt.Errorf("config: TRESTLE_TOKENS entry %q repeats another entry's hash", name)
+			return nil, fmt.Errorf("config: %s entry %q repeats another entry's hash", variable, name)
 		}
 		names[name], hashes[t.Hash] = true, true
 		out = append(out, t)

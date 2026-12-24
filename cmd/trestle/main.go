@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,7 +15,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -81,7 +79,15 @@ func run(args []string) error {
 	case "token":
 		return runToken(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	case "upload":
-		return runUpload(args[1:], os.Stdout)
+		return runUpload(args[1:], os.Stdout, os.Stderr)
+	case "delete":
+		return runDelete(args[1:], os.Stdout)
+	case "expire":
+		return runExpire(args[1:], os.Stdout)
+	case "purge":
+		return runPurge(args[1:], os.Stdout)
+	case "bulk-expire":
+		return runBulkExpire(args[1:], os.Stdout)
 	case "version":
 		fmt.Println(buildVersion())
 		if c := buildCommit(); c != "" {
@@ -110,7 +116,17 @@ usage:
   trestle token mint --name <consumer>  print a new token to stdout, name=sha256 to stderr
   trestle token hash                    read a token on stdin, print its sha256 hex
   trestle upload <file> [--ttl 30d]     upload a file, print its public URL (its
-                                        sha256 on a private instance)
+                                        sha256 on a private instance); the id and
+                                        expiry go to stderr. --ttl never keeps it
+  trestle delete <url|sha256>           drop your claim on an upload; final
+  trestle expire <url|sha256> <ttl|never>
+                                        change when your claim ends
+  trestle purge <url|sha256> --reason <text> [--for 30d]
+                                        admin: remove for every owner, now, and
+                                        refuse re-upload (for good without --for)
+  trestle bulk-expire <ttl> [--token <name>]... [--apply]
+                                        admin: give permanent uploads an expiry;
+                                        a dry run unless --apply
   trestle version                       print the build version and commit
 
 ` + "`trestle token mint --name x > token`" + ` captures only the secret; the
@@ -140,15 +156,25 @@ server configuration is env-only, TRESTLE_-prefixed. There are no config files.
   TRESTLE_QUOTA_BYTES_BY_TOKEN   name=bytes,… — a quota of its own for the named
                                  tokens (each must be in TRESTLE_TOKENS); every
                                  other token takes the one above. Default unset.
+  TRESTLE_DEFAULT_TTL_BY_TOKEN   name=ttl,… — how long an upload from the named
+                                 token lives when it names no ttl. Other tokens
+                                 upload permanently. Default unset.
+  TRESTLE_ADMIN_TOKENS           name=sha256hex,… — who may purge and
+                                 bulk-expire, over loopback only. Default unset:
+                                 there are no admin routes.
   TRESTLE_SWEEP_INTERVAL         how often serve reclaims expired blobs. Default 1h.
   TRESTLE_LOG_LEVEL              debug | info | warn | error. Default info.
   TRESTLE_LOG_FORMAT             json | text. Default json.
   TRESTLE_SHUTDOWN_GRACE         how long in-flight requests get on SIGTERM. Default 20s.
 
-the upload client reads:
+upload, delete and expire read:
 
   TRESTLE_URL                    the API base, e.g. http://127.0.0.1:4014
   TRESTLE_TOKEN                  the plaintext bearer token
+
+purge and bulk-expire read TRESTLE_ADMIN_TOKEN, the plaintext admin token, and
+TRESTLE_URL (default: this host's loopback on TRESTLE_PORT). Under Docker run
+them in the container: docker exec -e TRESTLE_ADMIN_TOKEN trestle trestle purge …
 `
 }
 
@@ -184,6 +210,8 @@ func setup(cfg config.Config, logger *slog.Logger) (deps, error) {
 		Allowed:       cfg.AllowedTypes,
 		Quota:         cfg.QuotaBytesPerToken,
 		Quotas:        cfg.QuotaBytesByToken,
+		DefaultTTLs:   cfg.DefaultTTLByToken,
+		Admins:        cfg.AdminTokens,
 		Version:       buildVersion(),
 		Commit:        buildCommit(),
 		Ready:         func() error { return ready(blobs.TempDir(), indexDir) },
@@ -393,21 +421,39 @@ func reconcile(ctx context.Context, d deps) error {
 	for _, h := range d.index.Hashes() {
 		recorded[h] = true
 	}
+	// A blob with no record but a removal record is a removal interrupted
+	// before the blob went. It is not evidence of a missing index, so it is
+	// deleted and left out of the guard below.
+	gone := map[string]bool{}
+	for _, h := range d.index.Removed() {
+		gone[h] = true
+	}
 	present := map[string]bool{}
-	var orphans []string
+	var orphans, removed []string
 	for _, h := range onDisk {
 		present[h] = true
-		if !recorded[h] {
+		switch {
+		case recorded[h]:
+		case gone[h]:
+			removed = append(removed, h)
+		default:
 			orphans = append(orphans, h)
 		}
 	}
+	held := len(onDisk) - len(removed)
 	// An orphan is normally one or two blobs left by a crash between a record
 	// removal and its blob delete. A whole tree of them is not that: it is an
 	// index that failed to mount or a restore that brought back blobs/ alone,
 	// and deleting the bytes would turn a recoverable state into a permanent
 	// one. Refuse to boot rather than guess.
-	if len(orphans) > 0 && (len(recorded) == 0 || (len(onDisk) >= 4 && len(orphans)*2 > len(onDisk))) {
-		return fmt.Errorf("reconcile: %d of %d blobs under TRESTLE_DATA_DIR have no record; refusing to delete them — restore index/ or clear blobs/ deliberately", len(orphans), len(onDisk))
+	if len(orphans) > 0 && (len(recorded) == 0 || (held >= 4 && len(orphans)*2 > held)) {
+		return fmt.Errorf("reconcile: %d of %d blobs under TRESTLE_DATA_DIR have no record; refusing to delete them — restore index/ or clear blobs/ deliberately", len(orphans), held)
+	}
+	for _, h := range removed {
+		d.logger.Info("deleting the blob of an interrupted removal", "sha256", h)
+		if err := d.blobs.Delete(ctx, h); err != nil {
+			return err
+		}
 	}
 	for _, h := range orphans {
 		d.logger.Warn("deleting orphan blob with no record", "sha256", h)
@@ -476,103 +522,4 @@ func mintToken(name string, stdout, stderr io.Writer) error {
 func tokenHash(tok string) string {
 	sum := sha256.Sum256([]byte(tok))
 	return hex.EncodeToString(sum[:])
-}
-
-func runUpload(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("upload", flag.ContinueOnError)
-	ttl := fs.String("ttl", "", "expire after this long: a Go duration or Nd days (default: never)")
-	// flag stops at the first positional, and `upload shot.png --ttl 30d` is
-	// the natural order, so parse around each positional.
-	var files []string
-	for {
-		if err := fs.Parse(args); err != nil {
-			return err
-		}
-		if fs.NArg() == 0 {
-			break
-		}
-		files = append(files, fs.Arg(0))
-		args = fs.Args()[1:]
-	}
-	if len(files) != 1 {
-		return errors.New("upload: expected exactly one file")
-	}
-	base := strings.TrimRight(strings.TrimSpace(os.Getenv("TRESTLE_URL")), "/")
-	if base == "" {
-		return errors.New("upload: TRESTLE_URL is required (e.g. http://127.0.0.1:4014)")
-	}
-	token := strings.TrimSpace(os.Getenv("TRESTLE_TOKEN"))
-	if token == "" {
-		return errors.New("upload: TRESTLE_TOKEN is required")
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	u, err := upload(ctx, http.DefaultClient, base, token, files[0], *ttl)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(stdout, u)
-	return err
-}
-
-// upload POSTs the file's raw bytes and returns the public URL, or, from a
-// private instance whose url is null, the sha256: the handle the caller
-// reads the blob back by, at /v1/blobs/{sha256}. Errors quote the server's error body, never
-// the token.
-func upload(ctx context.Context, client *http.Client, base, token, path, ttl string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("upload: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	st, err := f.Stat()
-	if err != nil {
-		return "", fmt.Errorf("upload: %w", err)
-	}
-
-	target := base + "/v1/uploads"
-	if ttl != "" {
-		target += "?" + url.Values{"ttl": {ttl}}.Encode()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, f)
-	if err != nil {
-		return "", fmt.Errorf("upload: TRESTLE_URL: %w", err)
-	}
-	req.ContentLength = st.Size()
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/octet-stream")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("upload: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return "", fmt.Errorf("upload: %w", err)
-	}
-	if resp.StatusCode != http.StatusCreated {
-		var e struct{ Error, Message string }
-		if json.Unmarshal(body, &e) == nil && e.Error != "" {
-			return "", fmt.Errorf("upload: %d %s: %s", resp.StatusCode, e.Error, e.Message)
-		}
-		return "", fmt.Errorf("upload: unexpected status %s", resp.Status)
-	}
-	var ok struct {
-		URL    *string `json:"url"`
-		SHA256 string  `json:"sha256"`
-	}
-	if err := json.Unmarshal(body, &ok); err != nil {
-		return "", errors.New("upload: response carried no url")
-	}
-	if ok.URL == nil {
-		if !blob.ValidHash(ok.SHA256) {
-			return "", errors.New("upload: response carried neither a url nor a sha256")
-		}
-		return ok.SHA256, nil
-	}
-	if *ok.URL == "" {
-		return "", errors.New("upload: response carried no url")
-	}
-	return *ok.URL, nil
 }

@@ -159,7 +159,7 @@ func TestUploadClient(t *testing.T) {
 	t.Setenv("TRESTLE_URL", srv.URL+"/")
 	t.Setenv("TRESTLE_TOKEN", agentTok)
 	var out bytes.Buffer
-	if err := runUpload([]string{path, "--ttl", "30d"}, &out); err != nil {
+	if err := runUpload([]string{path, "--ttl", "30d"}, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if strings.TrimSpace(out.String()) != want {
@@ -171,12 +171,12 @@ func TestUploadClient(t *testing.T) {
 	}
 
 	t.Setenv("TRESTLE_TOKEN", "wrong-token")
-	err := runUpload([]string{path}, &out)
+	err := runUpload([]string{path}, &out, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "wrong-token") {
 		t.Fatalf("wrong token error = %v", err)
 	}
 	t.Setenv("TRESTLE_URL", "")
-	if err := runUpload([]string{path}, &out); err == nil || !strings.Contains(err.Error(), "TRESTLE_URL") {
+	if err := runUpload([]string{path}, &out, io.Discard); err == nil || !strings.Contains(err.Error(), "TRESTLE_URL") {
 		t.Fatalf("missing TRESTLE_URL error = %v", err)
 	}
 }
@@ -394,7 +394,7 @@ func TestUploadClientPrivateInstancePrintsSHA(t *testing.T) {
 	t.Setenv("TRESTLE_URL", srv.URL)
 	t.Setenv("TRESTLE_TOKEN", agentTok)
 	var out bytes.Buffer
-	if err := runUpload([]string{path}, &out); err != nil {
+	if err := runUpload([]string{path}, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.TrimSpace(out.String()); got != hex.EncodeToString(sum[:]) {

@@ -45,6 +45,11 @@ by `TRESTLE_PUBLIC_SERVE`:
 A bad `TRESTLE_PUBLIC_SERVE` value (anything `strconv.ParseBool` does not
 accept) refuses the boot, naming the variable.
 
+*Amended by SERV-258:* per-owner expiry, per-token default TTLs, removal
+records, the "image expired" placeholder, purge and bulk expiry are in
+[`serv-258-delete-expire-placeholder.md`](serv-258-delete-expire-placeholder.md).
+Where it differs from this document, it wins.
+
 ## Storage: content hash is the key (IDEA-51 §A1)
 
 Both the blob store and the index key on the **SHA-256 of the bytes**, hex.
@@ -148,10 +153,10 @@ second file format for a table that will hold thousands of rows, not millions.
 
 - `owners` is the set of token **names** that uploaded these bytes. Ownership
   is what `DELETE` and the bare index are scoped to.
-- `expires_at` is the latest of every upload's requested expiry; an upload
-  with no `ttl` makes the blob permanent (`null`). Later uploads can only
-  extend or make permanent, never shorten — a URL already pasted somewhere
-  must not be shortened by a stranger re-uploading the same bytes.
+- Each owner has its own expiry, and `expires_at` is the latest of them
+  (SERV-258; `owner_expires_at` is written when they differ). An upload with no
+  `ttl` is permanent unless its token has a default. An upload only extends;
+  only the owner's own `expire` or `delete` shortens its claim.
 
 ## API
 
@@ -377,7 +382,8 @@ leave the service.
 
 ### `GET /m/{sha256}` and `GET /m/{sha256}.{ext}`
 
-- Unknown, expired, or `ext` disagreeing with the record → **404**. The
+- Unknown, or `ext` disagreeing with the record → **404**. A removed sha
+  (expired, deleted, purged) → the placeholder (SERV-258). The
   extension in a path is **derived from the record**, never from a client
   filename (IDEA-51 §A3), so `…/x.png` can never serve `text/html`.
 - `HEAD` and byte ranges via `http.ServeContent`, so video seeks.
@@ -435,8 +441,8 @@ against.
 Expiry is honoured on the serve path the moment it passes — the sweep is
 about disk, not about correctness.
 
-No default TTL. SERV-134 wants a URL "stable enough to sit in a ticket for a
-year"; a caller that wants less says so.
+A default TTL is per token and off unless configured
+(`TRESTLE_DEFAULT_TTL_BY_TOKEN`, SERV-258).
 
 ## Config (env-only, no files)
 

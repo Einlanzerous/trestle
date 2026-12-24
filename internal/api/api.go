@@ -26,6 +26,12 @@ type Deps struct {
 	Allowed       sniff.AllowList  // nil is the default allow-list
 	Quota         int64            // bytes a token may own, unless Quotas names it
 	Quotas        map[string]int64 // per-token overrides of Quota, by token name
+	// DefaultTTLs is the lifetime of an upload that names none, by token
+	// name. A token not listed uploads permanently.
+	DefaultTTLs map[string]time.Duration
+	// Admins may purge and bulk-expire, over loopback only. With none, the
+	// admin routes are not mounted.
+	Admins []config.Token
 
 	// Private is TRESTLE_PUBLIC_SERVE=false: /m/ is not mounted at all, and
 	// an upload's url is null. The zero value is the public instance.
@@ -75,12 +81,18 @@ func NewRouter(d Deps) http.Handler {
 	mux.HandleFunc("POST /v1/uploads", a.auth(a.upload))
 	mux.HandleFunc("GET /v1/uploads", a.auth(a.list))
 	mux.HandleFunc("GET /v1/uploads/{id}", a.auth(a.get))
+	mux.HandleFunc("PATCH /v1/uploads/{id}", a.auth(a.setExpiry))
 	mux.HandleFunc("DELETE /v1/uploads/{id}", a.auth(a.delete))
 	// On both kinds of instance: on a private one it is the only read path.
 	mux.HandleFunc("GET /v1/blobs/{sha256}", a.auth(a.blobRead))
 
 	if !d.Private {
 		mux.HandleFunc("GET /m/{file}", a.media)
+	}
+	// Not mounted rather than refused, for the same reason as /m/ above.
+	if len(d.Admins) > 0 {
+		mux.HandleFunc("POST /v1/admin/purge/{sha256}", a.admin(a.purge))
+		mux.HandleFunc("POST /v1/admin/expire", a.admin(a.bulkExpire))
 	}
 
 	return a.logRequests(mux)

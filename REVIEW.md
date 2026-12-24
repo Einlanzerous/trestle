@@ -4,7 +4,7 @@ What a review of *this* repo is for. The shared reviewer (construct-server
 `docs/pr-reviewer.md`) supplies the procedure; this file supplies the
 judgement. `CLAUDE.md` states the invariants — read it first, and the design
 of record at `docs/decisions/serv-134-trestle-v1.md` before reviewing a
-change to the API, the storage layout, or the serve headers. Six of the
+change to the API, the storage layout, or the serve headers. Its
 invariants are what most of this file is about.
 
 ## What CI already proves
@@ -22,7 +22,7 @@ construction — they are checked by reading.
 
 ## Always check
 
-### 1. The six invariants (CLAUDE.md)
+### 1. The invariants (CLAUDE.md)
 
 For any change touching `internal/blob/`, `internal/index/`, `internal/api/`
 or `internal/sniff/`, check directly against these:
@@ -37,21 +37,24 @@ or `internal/sniff/`, check directly against these:
    type from a `/m/` path's extension rather than the record, is 🔴 — it is
    what stops `screenshot.png` serving `text/html` from the estate's origin.
 3. **`/m/` is public and serves only blobs.** No listing, no index, no API
-   under it, ever. A route under `/m/` that returns anything but blob bytes
-   is 🔴 on sight.
+   under it, ever. A route under `/m/` that returns anything but blob bytes,
+   or the fixed placeholder for a removed one, is 🔴 on sight.
 4. **SVG is never served inline.** `Content-Disposition: attachment` plus
    the sandboxing CSP. A change that serves SVG `inline`, or that adds a
    sanitizer instead of the disposition header, is a finding — sanitizing
    was rejected on the design doc's own reasoning: a sanitizer has to be
    right forever, and the use case never needs an SVG to be a document.
-5. **Expiry only ever extends.** Any path where a later upload's `ttl` can
-   shorten an existing record's `expires_at`, rather than only extend it or
-   make it permanent, is 🔴 — a URL already pasted somewhere must not be
-   shortened by a stranger re-uploading the same bytes.
+5. **Nobody can shorten another owner's URL.** Any path where an upload's
+   `ttl` shortens a claim, or where one token's `expire` or `delete` moves
+   another's expiry, is 🔴 — a URL already pasted somewhere must not be
+   shortened by a stranger. Only an admin's `purge` and `bulk-expire` may.
 6. **Tokens never reach a log line or an error message.** The service holds
    hashes (`TRESTLE_TOKENS` is `name=sha256hex`); the name is the actor. Any
    log line, panic message, or error string interpolating a token or its
    hash is 🔴.
+7. **A removal is recorded before it happens** (SERV-258). A path that unlinks
+   an index record or blob for a removal before the removal record is durable
+   is 🔴.
 
 ### 2. The serve-header contract (`GET /m/{sha256}[.{ext}]`)
 
@@ -100,7 +103,7 @@ real publish build). Check both together if either changes.
 
 ## Severity
 
-- **🔴 Important** — breaks one of the six invariants, widens what `/m/` or
+- **🔴 Important** — breaks one of the invariants, widens what `/m/` or
   `/v1/*` exposes, leaks a token, or does not do what the ticket asked.
 - **🟡 Nit** — conventions, clarity, a comment that will mislead. Never
   blocking.

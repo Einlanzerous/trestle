@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"net/http"
 	"time"
 
@@ -24,8 +26,16 @@ const (
 	// placeholderCache is short and not immutable: a removed sha can be
 	// uploaded again, and the picture can be swapped.
 	placeholderCache = "public, max-age=300"
-	placeholderETag  = `"trestle-removed"`
 )
+
+// placeholderETag is taken from the picture, so a cache that revalidates an
+// old one is not told it is still current after a swap.
+var placeholderETag = etagOf(placeholderPNG)
+
+func etagOf(b []byte) string {
+	sum := sha256.Sum256(b)
+	return `"removed-` + hex.EncodeToString(sum[:8]) + `"`
+}
 
 // servePlaceholder answers a removed sha's /m/ URL. The status is 200 because
 // GitHub's image proxy shows a broken image for anything else, and the type is

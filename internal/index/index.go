@@ -510,37 +510,75 @@ func (ix *Index) Disown(hash, owner string, now time.Time, onLast func() error) 
 	return true, onLast()
 }
 
+// sweepBatch bounds how long a sweep holds the lock: a removal record is a
+// file and an fsync each, and every read and upload waits on the same lock.
+const sweepBatch = 100
+
 // Sweep removes every record expired or purged at now, calling del for each
 // blob under the lock so an upload of the same bytes cannot land in between.
-// The removal records are made durable first, then the record files are
-// unlinked and index/ is fsynced once for all of them, before any blob is
-// deleted: a power loss can then bring back a blob without its record (an
-// orphan reconcile reclaims), never a record without its blob, nor a removal
-// without its removal record. It keeps going past a failing unlink or del and
-// returns the first error with what it removed.
+// It works in batches of sweepBatch, releasing the lock between them. It
+// keeps going past a failing unlink or del and returns the first error with
+// what it removed.
 func (ix *Index) Sweep(now time.Time, del func(hash string) error) ([]Record, error) {
+	var removed []Record
+	var first error
+	for batch := range slices.Chunk(ix.dead(now), sweepBatch) {
+		got, err := ix.sweep(batch, now, del)
+		removed = append(removed, got...)
+		first = firstErr(first, err)
+		// Nothing gone means the disk is refusing; the next sweep retries.
+		if err != nil && len(got) == 0 {
+			break
+		}
+	}
+	return removed, first
+}
+
+func (ix *Index) deadLocked(r *Record, now time.Time) bool {
+	return r.Expired(now) || ix.purgedLocked(r)
+}
+
+// dead is every hash to sweep at now, sorted so the filesystem calls are
+// predictable and the test can assert them.
+func (ix *Index) dead(now time.Time) []string {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	var out []string
+	for hash, r := range ix.recs {
+		if ix.deadLocked(r, now) {
+			out = append(out, hash)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// sweep removes one batch. The removal records are made durable first, then
+// the record files are unlinked and index/ is fsynced once for all of them,
+// before any blob is deleted: a power loss can then bring back a blob without
+// its record (an orphan reconcile reclaims), never a record without its blob,
+// nor a removal without its removal record.
+func (ix *Index) sweep(hashes []string, now time.Time, del func(hash string) error) ([]Record, error) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	var dead []string
 	var gone []Removal
-	for hash, r := range ix.recs {
-		switch {
-		case ix.purgedLocked(r):
-			// The purge's own removal record stands.
-		case r.Expired(now):
-			gone = append(gone, Removal{SHA256: hash, Ext: r.Ext, Reason: Expired, At: stamp(*r.ExpiresAt)})
-		default:
+	for _, hash := range hashes {
+		// The lock was free since the list was made: the bytes may have been
+		// uploaded again, or removed another way.
+		r, ok := ix.recs[hash]
+		if !ok || !ix.deadLocked(r, now) {
 			continue
 		}
 		dead = append(dead, hash)
+		// A purge's own removal record stands.
+		if !ix.purgedLocked(r) {
+			gone = append(gone, Removal{SHA256: hash, Ext: r.Ext, Reason: Expired, At: stamp(*r.ExpiresAt)})
+		}
 	}
 	if len(dead) == 0 {
 		return nil, nil
 	}
-	// Deterministic order, so the calls are predictable and the test can
-	// assert them.
-	slices.Sort(dead)
-	slices.SortFunc(gone, func(a, b Removal) int { return strings.Compare(a.SHA256, b.SHA256) })
 	if err := ix.recordRemovalsLocked(gone...); err != nil {
 		return nil, err
 	}

@@ -103,7 +103,7 @@ real publish build). Check both together if either changes.
 
 ## Severity
 
-- **🔴 Important** — breaks one of the six invariants, widens what `/m/` or
+- **🔴 Important** — breaks one of the invariants, widens what `/m/` or
   `/v1/*` exposes, leaks a token, or does not do what the ticket asked.
 - **🟡 Nit** — conventions, clarity, a comment that will mislead. Never
   blocking.

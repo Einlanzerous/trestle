@@ -110,6 +110,21 @@ func TestDeleteCommand(t *testing.T) {
 	}
 }
 
+// An older server's 204 carries no Trestle-Blob header, so the command must
+// not claim the bytes went.
+func TestDeleteAgainstAServerThatDoesNotSay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	t.Setenv("TRESTLE_URL", srv.URL)
+	t.Setenv("TRESTLE_TOKEN", agentTok)
+	out, err := run1(t, "delete", strings.Repeat("ab", 32))
+	if err != nil || !strings.Contains(out, "did not say") || strings.Contains(out, "removed;") {
+		t.Fatalf("delete = %q, %v", out, err)
+	}
+}
+
 func TestExpireCommand(t *testing.T) {
 	d, hash, url, _ := cli(t, false)
 	out, err := run1(t, "expire", url, "30d")

@@ -3,6 +3,7 @@ package index
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -272,5 +273,40 @@ func TestShorteningTheOnlyLongOwnerShortensTheBlob(t *testing.T) {
 	}
 	if _, ok := ix.Get(hash('a'), *at(time.Hour)); ok {
 		t.Fatal("live past every claim")
+	}
+}
+
+// A large sweep lets the lock go between batches, and a batch looks again at
+// each hash, which may have been uploaded afresh in the gap.
+func TestSweepWorksInBatches(t *testing.T) {
+	s := newStore(t)
+	for i := range sweepBatch*2 + 1 {
+		if _, err := s.upload(t, fmt.Sprint("expires ", i), "alice", at(time.Minute), t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := t0.Add(time.Minute)
+	listed := s.ix.dead(later)
+	again, err := s.upload(t, "expires 0", "alice", nil, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.rec.Reset()
+	if got, err := s.ix.sweep([]string{again}, later, s.del); err != nil || len(got) != 0 || len(s.rec.Ops()) != 0 {
+		t.Fatalf("swept a hash uploaded again since it was listed: %v %v %q", got, err, s.rec.Ops())
+	}
+
+	removed, err := s.ix.Sweep(later, s.del)
+	if err != nil || len(removed) != len(listed)-1 {
+		t.Fatalf("sweep: removed=%d of %d, err=%v", len(removed), len(listed)-1, err)
+	}
+	syncs := 0
+	for _, op := range s.rec.Ops() {
+		if op == "fsyncdir index" {
+			syncs++
+		}
+	}
+	if syncs != 2 {
+		t.Fatalf("%d batches for %d records, want 2", syncs, len(removed))
 	}
 }

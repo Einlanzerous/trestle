@@ -14,6 +14,10 @@ promote or rollback moves both. This file is what a block has to decide; the
   with `docker exec`.
 - **Routers**: `/v1/admin/*` must never be routed. It refuses anything that is
   not loopback regardless.
+- **Full disk**: every removal writes its removal record before it unlinks
+  anything, so with no space left `delete`, `purge` and the sweep all fail and
+  free nothing, and a purge that failed is not enforced. Make room elsewhere on
+  the filesystem (a removal needs a few hundred bytes), then run them again.
 - **Data**: `removed/` is part of the data dir and of its backup. Losing it
   turns placeholders back into 404s and lifts every purge.
 - **Rollback** to a release before SERV-258 stops enforcing purges and serves

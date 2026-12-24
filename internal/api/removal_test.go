@@ -198,6 +198,26 @@ func TestRemovedServesThePlaceholder(t *testing.T) {
 	}
 }
 
+// A swapped picture must not be answered 304 to a cache holding the old one.
+func TestPlaceholderETagFollowsThePicture(t *testing.T) {
+	if etagOf([]byte("one picture")) == etagOf([]byte("another")) {
+		t.Fatal("different pictures share an ETag")
+	}
+	e := newEnv(t)
+	up := e.upload(aliceTok, "", file(pngHead, 700, 31), http.StatusCreated)
+	e.do(http.MethodDelete, "/v1/uploads/"+up.ID, aliceTok, nil)
+	tag := e.do(http.MethodGet, "/m/"+up.ID, "", nil).Header().Get("ETag")
+	if tag != etagOf(placeholderPNG) {
+		t.Fatalf("ETag = %q", tag)
+	}
+	if rec := e.do(http.MethodGet, "/m/"+up.ID, "", nil, "If-None-Match", tag); rec.Code != http.StatusNotModified {
+		t.Fatalf("revalidating the current picture = %d", rec.Code)
+	}
+	if rec := e.do(http.MethodGet, "/m/"+up.ID, "", nil, "If-None-Match", etagOf([]byte("an older picture"))); !isPlaceholder(rec) {
+		t.Fatalf("revalidating an older picture = %d", rec.Code)
+	}
+}
+
 func TestPrivateInstanceHasNoPlaceholder(t *testing.T) {
 	e := newEnv(t, private)
 	rec := e.do(http.MethodPost, "/v1/uploads", aliceTok, bytes.NewReader(file(pngHead, 600, 1)))

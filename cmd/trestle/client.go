@@ -254,8 +254,13 @@ func runDelete(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	msg := "removed; no token holds these bytes now"
-	if hdr.Get("Trestle-Blob") == "kept" {
+	// A server from before this header answers 204 alone, and may still be
+	// serving the bytes for another token.
+	msg := "your claim is gone; the server did not say whether the bytes are still served"
+	switch hdr.Get("Trestle-Blob") {
+	case "removed":
+		msg = "removed; no token holds these bytes now"
+	case "kept":
 		msg = "your claim is gone, but another token holds these bytes, so they are still served"
 	}
 	_, err = fmt.Fprintf(stdout, "%s: %s\n", hash, msg)

@@ -65,6 +65,10 @@ rollback) leaves both a removal record and an index record:
   answered 204, and an upload removes the removal record only after its own
   record is durable.
 
+A sweep does this in batches of 100 and lets the index lock go between them,
+since each removal record costs an fsync and every read waits on that lock.
+A full disk stops removals altogether: see `deploy/README.md`.
+
 Boot reconcile deletes a blob that has a removal record and no index record,
 and leaves it out of the "index is missing" guard: a sweep interrupted across
 many expiries would otherwise refuse the boot.
@@ -87,8 +91,9 @@ another PNG to change the picture.
   be uploaded again;
 - `Trestle-Removed: true` (CORS-exposed), so code can tell it from the image
   it asked for. The reason is in the log line, not the header;
-- its own `ETag`, no `Last-Modified`, and ranges ignored, so a client holding
-  the old bytes gets the whole picture.
+- an `ETag` of its own, taken from the picture's bytes so a swap is seen, no
+  `Last-Modified`, and ranges ignored, so a client holding the old bytes gets
+  the whole picture.
 
 A sha never held is 404. A wrong extension is 404. `GET /v1/blobs/{sha256}`
 stays 404 for removed bytes, and a private instance has no `/m/`: an

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/Einlanzerous/trestle/compare/v0.3.0...v0.4.0) (2026-12-24)
+
+
+### Features
+
+* **api:** delete, expire and purge uploads, with an "image expired" placeholder (SERV-258) ([#12](https://github.com/Einlanzerous/trestle/issues/12)) ([d1e13d2](https://github.com/Einlanzerous/trestle/commit/d1e13d253d0330dc4498567d4decdc2d78548687))
+
 ## [0.3.0](https://github.com/Einlanzerous/trestle/compare/v0.2.0...v0.3.0) (2026-11-15)
 
 
